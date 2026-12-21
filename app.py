@@ -55,6 +55,38 @@ server.app.before_request_funcs[None] = [
 lock = asyncio.Semaphore(int(os.getenv("MAX_CONCURRENT", "1")))
 
 
+async def wait_cf_challenge(page, attempts=10):
+    """Wait until the Cloudflare 'Just a moment' interstitial is gone (same idea as the cf_clearance package)."""
+    for _ in range(attempts):
+        try:
+            title = await page.title()
+        except Exception:
+            await asyncio.sleep(1)
+            continue
+        if "Just a moment" in title:
+            await asyncio.sleep(2)
+            continue
+        return True
+    return False
+
+
+async def fetch_cf_clearance(ctx, url):
+    """Open the real site in the same context and return cf_clearance once the challenge passes."""
+    page = await ctx.new_page()
+    try:
+        await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        await wait_cf_challenge(page)
+        await asyncio.sleep(1)
+        for c in await ctx.cookies([url]):
+            if c["name"] == "cf_clearance":
+                return c["value"]
+    except Exception as e:
+        log.warning(f"cf_clearance fetch failed: {e}")
+    finally:
+        await page.close()
+    return None
+
+
 @app.before_serving
 async def startup():
     asyncio.create_task(server.run())
@@ -108,6 +140,10 @@ async def solve():
 
                 # Solve Turnstile
                 result = await solver.solve(site_url=url, site_key=key, page=page)
+
+                # Visit the real site so Cloudflare can issue cf_clearance
+                if result and result.token:
+                    await fetch_cf_clearance(ctx, url)
 
                 # ★ Extract cookies after solve
                 try:
