@@ -1,4 +1,4 @@
-"""Turnstile Solver API + KataBump Auto Login"""
+"""Turnstile Solver API + KataBump Auto Login (Improved Headers)"""
 import asyncio
 import logging
 import os
@@ -22,7 +22,7 @@ HEADLESS = os.getenv("HEADLESS", "true").lower() in ("1", "true", "yes")
 INTERNAL_PORT = 18088
 
 KATABUMP_LOGIN_URL = "https://dashboard.katabump.com/auth/login"
-KATABUMP_SITE_KEY = "0x4AAAAAAA1IssKDXD0TRMjP"  # fallback
+KATABUMP_SITE_KEY = "0x4AAAAAAA1IssKDXD0TRMjP"
 
 app = Quart(__name__)
 server = TurnstileSolverServer(
@@ -44,14 +44,12 @@ solver = TurnstileSolver(
 )
 server.solver = solver
 
-# Allow OPTIONS without secret
+# Allow OPTIONS
 _orig_before = server._before_request
-
 async def _before_request():
     if request.method == "OPTIONS":
         return None
     return await _orig_before()
-
 server.app.before_request_funcs[None] = [
     f for f in server.app.before_request_funcs.get(None, []) if f != _orig_before
 ] + [_before_request]
@@ -59,7 +57,7 @@ server.app.before_request_funcs[None] = [
 lock = asyncio.Semaphore(int(os.getenv("MAX_CONCURRENT", "1")))
 
 
-async def wait_cf_challenge(page, attempts=12):
+async def wait_cf_challenge(page, attempts=15):
     for _ in range(attempts):
         try:
             title = await page.title()
@@ -73,9 +71,7 @@ async def wait_cf_challenge(page, attempts=12):
 
 
 async def extract_sitekey(page):
-    """Try to find Turnstile sitekey from the page."""
     try:
-        # data-sitekey attribute
         sitekey = await page.evaluate("""() => {
             const el = document.querySelector('[data-sitekey]');
             return el ? el.getAttribute('data-sitekey') : null;
@@ -86,7 +82,6 @@ async def extract_sitekey(page):
         pass
 
     try:
-        # from scripts / turnstile.render
         content = await page.content()
         m = re.search(r'0x4[A-Za-z0-9_-]{20,}', content)
         if m:
@@ -135,7 +130,6 @@ async def solve():
 
     if not url or not key:
         return jsonify(status="failed", error="site_url and site_key are required"), 400
-
     if server.down:
         return jsonify(status="failed", error="solver not ready"), 503
 
@@ -153,11 +147,11 @@ async def solve():
 
                 result = await solver.solve(site_url=url, site_key=key, page=page)
 
-                # Visit real site for cf_clearance
                 if result and result.token:
                     try:
-                        await page.goto(url, wait_until="domcontentloaded", timeout=25000)
+                        await page.goto(url, wait_until="domcontentloaded", timeout=30000)
                         await wait_cf_challenge(page)
+                        await asyncio.sleep(2)
                     except Exception as e:
                         log.warning(f"clearance visit failed: {e}")
 
@@ -196,9 +190,8 @@ async def solve():
 @app.route("/login", methods=["GET", "POST"])
 async def login():
     """
-    Auto login to KataBump.
+    Full auto login for KataBump
     Params: email, password
-    Returns: cookies after successful login + token + cf_clearance
     """
     if API_SECRET and request.headers.get("secret") != API_SECRET:
         return jsonify(status="failed", error="Forbidden"), 403
@@ -211,7 +204,6 @@ async def login():
 
     if not email or not password:
         return jsonify(status="failed", error="email and password are required"), 400
-
     if server.down:
         return jsonify(status="failed", error="solver not ready"), 503
 
@@ -221,22 +213,34 @@ async def login():
     user_agent = None
     login_success = False
     final_url = None
+    error_message = None
 
     try:
         async with lock:
             browser, pw = await solver.get_browser()
             try:
                 ctx, _ = await solver.get_browser_context(browser=browser)
+
+                # Realistic headers (matching your inspect)
+                await ctx.set_extra_http_headers({
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+                    "Accept-Language": "en-US,en;q=0.9",
+                    "sec-ch-ua": '"Google Chrome";v="159", "Not/A)Brand";v="8", "Chromium";v="159"',
+                    "sec-ch-ua-mobile": "?0",
+                    "sec-ch-ua-platform": '"Windows"',
+                    "Upgrade-Insecure-Requests": "1",
+                })
+
                 page = await ctx.new_page()
 
-                log.info(f"Opening {KATABUMP_LOGIN_URL}")
-                await page.goto(KATABUMP_LOGIN_URL, wait_until="domcontentloaded", timeout=30000)
+                log.info(f"[LOGIN] Opening {KATABUMP_LOGIN_URL}")
+                await page.goto(KATABUMP_LOGIN_URL, wait_until="domcontentloaded", timeout=45000)
                 await wait_cf_challenge(page)
-                await asyncio.sleep(1.5)
+                await asyncio.sleep(2)
 
-                # Get sitekey
+                # Extract sitekey
                 sitekey = await extract_sitekey(page)
-                log.info(f"Using sitekey: {sitekey}")
+                log.info(f"[LOGIN] Sitekey: {sitekey}")
 
                 # Solve Turnstile
                 result = await solver.solve(
@@ -248,39 +252,55 @@ async def login():
                 if not result or not result.token:
                     return jsonify(status="failed", error="Failed to solve Turnstile"), 500
 
-                log.info("Turnstile solved, filling form...")
+                log.info("[LOGIN] Turnstile solved successfully")
 
-                # Fill email & password
+                # Fill form
                 await page.fill('input[type="email"], input[name="email"]', email)
                 await page.fill('input[type="password"], input[name="password"]', password)
 
-                # Inject token if needed
-                await page.evaluate(f"""() => {{
-                    const el = document.querySelector('[name="cf-turnstile-response"]');
-                    if (el) el.value = "{result.token}";
-                }}""")
+                # Inject token
+                await page.evaluate(f"""(token) => {{
+                    let el = document.querySelector('[name="cf-turnstile-response"]');
+                    if (!el) {{
+                        el = document.createElement('input');
+                        el.type = 'hidden';
+                        el.name = 'cf-turnstile-response';
+                        document.querySelector('form')?.appendChild(el);
+                    }}
+                    el.value = token;
+                }}""", result.token)
 
-                # Click login
+                # Submit
+                log.info("[LOGIN] Submitting form...")
                 try:
-                    await page.click('button[type="submit"]', timeout=5000)
+                    await page.click('button[type="submit"]', timeout=8000)
                 except Exception:
-                    # fallback
                     await page.keyboard.press("Enter")
 
-                await asyncio.sleep(4)
-                final_url = page.url
-                log.info(f"After submit URL: {final_url}")
+                # Wait for navigation
+                try:
+                    await page.wait_for_load_state("networkidle", timeout=15000)
+                except Exception:
+                    await asyncio.sleep(5)
 
-                # Check success
+                final_url = page.url
+                log.info(f"[LOGIN] Final URL: {final_url}")
+
+                # Success detection
                 if "error=captcha" in final_url:
                     login_success = False
-                elif "login" not in final_url.lower() or "dashboard" in final_url or "servers" in final_url:
+                    error_message = "Captcha rejected"
+                elif "error=" in final_url:
+                    login_success = False
+                    error_message = f"Login error in URL: {final_url}"
+                elif "/auth/login" not in final_url:
                     login_success = True
                 else:
-                    # soft check
-                    login_success = "error=" not in final_url
+                    # still on login page
+                    login_success = False
+                    error_message = "Still on login page"
 
-                # Collect cookies
+                # Collect all cookies
                 cookies = await ctx.cookies()
                 for c in cookies:
                     all_cookies[c["name"]] = c["value"]
@@ -290,7 +310,7 @@ async def login():
                 try:
                     user_agent = await page.evaluate("() => navigator.userAgent")
                 except Exception:
-                    pass
+                    user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
 
             finally:
                 await browser.close()
@@ -304,11 +324,12 @@ async def login():
         status="success" if login_success else "failed",
         login_success=login_success,
         final_url=final_url,
+        error=error_message,
         token=result.token if result else None,
         cf_clearance=cf_clearance,
         cookies=all_cookies,
         user_agent=user_agent,
-        message="Login successful" if login_success else "Login may have failed (check final_url)"
+        message="Login successful" if login_success else "Login failed"
     )
 
 
